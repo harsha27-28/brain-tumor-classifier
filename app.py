@@ -647,7 +647,7 @@ def app_shell():
                 st.session_state.pop(k_, None)
             st.rerun()
     st.markdown('<div class="brand"><h1>🧠 MRI NeuroScan AI</h1></div>', unsafe_allow_html=True)
-    st.markdown('<div class="tagline">Brain tumor MRI classification · CNN + ZOA + SVM</div>',
+    st.markdown('<div class="tagline">Brain tumor MRI classification </div>',
                 unsafe_allow_html=True)
 
     page = st.session_state.get("page", PAGE_DASH)
