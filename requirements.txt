@@ -1,9 +1,10 @@
-streamlit==1.40.2
-tensorflow==2.16.1
-numpy==1.26.4
-Pillow==10.4.0
-joblib==1.4.2
-scikit-learn==1.5.2
-scipy==1.14.1
-requests==2.32.3
-PyMuPDF==1.24.14
+streamlit
+tensorflow-cpu==2.15.0
+numpy<2
+# CHANGE this to the sklearn version printed at the end of the Colab training
+scikit-learn==1.6.1
+scipy
+joblib
+pillow
+pymupdf
+requests
