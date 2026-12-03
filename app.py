@@ -16,7 +16,7 @@ import joblib
 import numpy as np
 import requests
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageDraw
 
 st.set_page_config(page_title="MRI NeuroScan AI", page_icon="🧠", layout="centered")
 
@@ -285,7 +285,7 @@ def verify_user(identifier, password):
 def auth_page():
     st.markdown('<div class="brand"><h1>🧠 MRI NeuroScan </h1></div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="tagline">Brain tumor MRI classification · CNN + ZOA + SVM</div>',
+        '<div class="tagline">Brain tumor MRI classification </div>',
         unsafe_allow_html=True,
     )
     if not USE_SUPABASE:
@@ -343,14 +343,36 @@ def auth_page():
 # ---------------------------------------------------------------
 # Model loading
 # ---------------------------------------------------------------
-@st.cache_resource
+@st.cache_resource(show_spinner=False)
 def load_models():
+    """Load the SVM bundle and MobileNetV2 once per Streamlit process."""
     from tensorflow.keras.applications import MobileNetV2
 
-    path = "model/zoa_svm.joblib" if os.path.exists("model/zoa_svm.joblib") else "zoa_svm.joblib"
-    bundle = joblib.load(path)
-    cnn = MobileNetV2(weights="imagenet", include_top=False,
-                      pooling="avg", input_shape=(224, 224, 3))
+    candidates = [
+        os.path.join("model", "zoa_svm.joblib"),
+        "zoa_svm.joblib",
+    ]
+    model_path = next((p for p in candidates if os.path.isfile(p)), None)
+    if model_path is None:
+        raise FileNotFoundError(
+            "Could not find model/zoa_svm.joblib or zoa_svm.joblib. "
+            "Place your trained model bundle in the model folder."
+        )
+
+    bundle = joblib.load(model_path)
+    required = {"scaler", "mask", "svm", "classes"}
+    missing = required.difference(bundle.keys())
+    if missing:
+        raise ValueError(f"The model bundle is missing: {', '.join(sorted(missing))}")
+
+    # ImageNet weights may download the first time. Streamlit caches this model
+    # so subsequent visits to the MRI page do not reload it.
+    cnn = MobileNetV2(
+        weights="imagenet",
+        include_top=False,
+        pooling="avg",
+        input_shape=(224, 224, 3),
+    )
     return bundle, cnn
 
 
@@ -487,6 +509,108 @@ def estimate_tumor(img, fov_mm):
         "pct_brain": 100.0 * area_px / float(brain.sum()),
         "overlay": Image.fromarray(base).resize((384, 384)),
     }
+
+
+def classify_image(img, cnn, scaler, mask, svm):
+    """Run the existing MobileNetV2 -> scaler -> ZOA mask -> SVM pipeline."""
+    from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
+
+    resized = img.convert("RGB").resize((224, 224))
+    arr = np.asarray(resized, dtype=np.float32)[None, ...]
+    arr = preprocess_input(arr)
+    features = cnn.predict(arr, verbose=0)
+    selected = scaler.transform(features)[:, mask]
+    probabilities = svm.predict_proba(selected)[0]
+    return probabilities
+
+
+def make_occlusion_heatmap(img, cnn, scaler, mask, svm, target_index,
+                           grid_size=7):
+    """
+    Classifier-agnostic explanation: hide each image patch and measure how
+    much the selected class probability changes. This is not segmentation.
+    """
+    from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
+
+    resized = img.convert("RGB").resize((224, 224))
+    original = np.asarray(resized, dtype=np.uint8)
+    baseline = classify_image(img, cnn, scaler, mask, svm)[target_index]
+
+    patch = 224 // grid_size
+    occluded_batch = []
+    locations = []
+
+    fill_value = np.mean(original.reshape(-1, 3), axis=0).astype(np.uint8)
+    for row in range(grid_size):
+        for col in range(grid_size):
+            x1, y1 = col * patch, row * patch
+            x2 = 224 if col == grid_size - 1 else (col + 1) * patch
+            y2 = 224 if row == grid_size - 1 else (row + 1) * patch
+
+            altered = original.copy()
+            altered[y1:y2, x1:x2] = fill_value
+            occluded_batch.append(altered)
+            locations.append((row, col))
+
+    batch = preprocess_input(np.asarray(occluded_batch, dtype=np.float32))
+    features = cnn.predict(batch, verbose=0)
+    selected = scaler.transform(features)[:, mask]
+    probabilities = svm.predict_proba(selected)[:, target_index]
+
+    heat = np.zeros((grid_size, grid_size), dtype=np.float32)
+    for (row, col), probability in zip(locations, probabilities):
+        heat[row, col] = max(0.0, float(baseline - probability))
+
+    # If all changes are tiny/negative, show magnitude of influence instead.
+    if float(heat.max()) < 1e-6:
+        for (row, col), probability in zip(locations, probabilities):
+            heat[row, col] = abs(float(baseline - probability))
+
+    if float(heat.max()) > 0:
+        heat /= float(heat.max())
+
+    # Smooth and enlarge the coarse patch map, then create a red/yellow overlay.
+    heat_img = Image.fromarray(np.uint8(np.clip(heat * 255, 0, 255)))
+    heat_img = heat_img.resize((224, 224), Image.Resampling.BICUBIC)
+    heat_array = np.asarray(heat_img, dtype=np.float32) / 255.0
+    heat_array = np.clip((heat_array - 0.18) / 0.82, 0, 1)
+
+    # Transparent overlay: stronger influence produces brighter red/yellow.
+    color = np.zeros((224, 224, 4), dtype=np.uint8)
+    color[..., 0] = 255
+    color[..., 1] = np.uint8(np.clip(heat_array * 210, 0, 210))
+    color[..., 2] = 20
+    color[..., 3] = np.uint8(np.clip(heat_array * 175, 0, 175))
+
+    base = resized.convert("RGBA")
+    overlay = Image.alpha_composite(base, Image.fromarray(color, mode="RGBA"))
+
+    # Draw a red circle around the strongest connected heatmap region.
+    # This marks an influential image region, NOT a medically segmented tumor.
+    try:
+        from scipy import ndimage as ndi
+        threshold = max(0.55, float(heat_array.max()) * 0.65)
+        candidate = heat_array >= threshold
+        labels, count = ndi.label(candidate)
+        if count > 0:
+            sizes = ndi.sum(candidate, labels, range(1, count + 1))
+            largest_label = int(np.argmax(sizes)) + 1
+            ys, xs = np.where(labels == largest_label)
+            if len(xs) >= 3:
+                cx = float(xs.mean())
+                cy = float(ys.mean())
+                radius = max(12.0, float(np.sqrt(((xs - cx) ** 2 + (ys - cy) ** 2).max())) + 8.0)
+                draw = ImageDraw.Draw(overlay)
+                draw.ellipse(
+                    (cx - radius, cy - radius, cx + radius, cy + radius),
+                    outline=(255, 0, 0, 255),
+                    width=4,
+                )
+    except Exception:
+        # Keep the heatmap available even if optional region post-processing fails.
+        pass
+
+    return overlay.convert("RGB").resize(img.size)
 
 
 PAGE_DASH = "🏠 Dashboard"
@@ -647,7 +771,7 @@ def app_shell():
                 st.session_state.pop(k_, None)
             st.rerun()
     st.markdown('<div class="brand"><h1>🧠 MRI NeuroScan AI</h1></div>', unsafe_allow_html=True)
-    st.markdown('<div class="tagline">Brain tumor MRI classification · CNN + ZOA + SVM</div>',
+    st.markdown('<div class="tagline">Brain tumor MRI classification </div>',
                 unsafe_allow_html=True)
 
     page = st.session_state.get("page", PAGE_DASH)
@@ -662,16 +786,21 @@ def app_shell():
 
 
 def classifier_page():
-    from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
-
-    bundle, cnn = load_models()
-    scaler, mask, svm, classes = (bundle["scaler"], bundle["mask"],
-                                  bundle["svm"], bundle["classes"])
+    st.markdown("### 🧠 MRI Scan Analysis")
+    st.write("Upload an MRI image to preview it and run the CNN-ZOA-SVM classifier.")
 
     uploaded = st.file_uploader(
-        "Upload MRI (JPG, PNG, BMP, TIFF, WEBP, PDF, DOCX)", type=UPLOAD_TYPES)
+        "Upload MRI image (JPG, JPEG, PNG, BMP, TIFF, WEBP, PDF or DOCX)",
+        type=UPLOAD_TYPES,
+        key="mri_uploader",
+    )
+
     if uploaded is None:
-        st.warning("For research and educational use only. Not a substitute for professional medical diagnosis.")
+        st.info("Upload an MRI image to begin.")
+        st.warning(
+            "For research and educational use only. "
+            "This application is not a substitute for professional medical diagnosis."
+        )
         return
 
     try:
@@ -679,89 +808,139 @@ def classifier_page():
     except Exception as e:
         st.error(f"Could not read this file: {e}")
         return
+
     if not images:
-        st.error("No usable image was found in this file.")
+        st.error("No usable image was found. Please upload a clear MRI image.")
         return
 
     if len(images) > 1:
-        i = st.selectbox(f"{len(images)} images found - choose one", range(len(images)),
-                         format_func=lambda x: f"Image {x + 1}")
+        selected_index = st.selectbox(
+            f"{len(images)} images found - choose one",
+            range(len(images)),
+            format_func=lambda x: f"Image {x + 1}",
+        )
     else:
-        i = 0
-    img = images[i]
-    key = (uploaded.name, uploaded.size, i)
+        selected_index = 0
 
-    # Analyze button is at the top, right under the uploader
-    if st.button("🔍 Analyze", type="primary", use_container_width=True):
-        with st.spinner("Analyzing..."):
-            arr = preprocess_input(
-                np.array(img.resize((224, 224)), dtype="float32")[None, ...])
-            feats = cnn.predict(arr, verbose=0)       # CNN features (1280)
-            X = scaler.transform(feats)[:, mask]      # ZOA-selected features
-            proba = svm.predict_proba(X)[0]           # SVM classification
-        kk = int(proba.argmax())
-        st.session_state["pred"] = {"key": key, "k": kk, "proba": proba}
-        store_log(st.session_state.get("username", ""), "analysis",
-                  f"{LABELS.get(classes[kk], classes[kk])} {proba[kk] * 100:.1f}%")
+    img = images[selected_index].convert("RGB")
+    file_key = (uploaded.name, uploaded.size, selected_index)
 
-    fov = FOV_MM
+    # Preview is deliberately displayed BEFORE model loading and analysis.
+    st.markdown("#### 🖼️ Uploaded MRI Preview")
+    st.image(img, caption=f"Selected image: {uploaded.name}",
+             use_container_width=True)
+
+    # Show the Analyze button immediately. Heavy models are loaded only
+    # after the user clicks it, not merely by opening the MRI Scan page.
+    analyze_clicked = st.button(
+        "🔍 Analyze MRI",
+        type="primary",
+        use_container_width=True,
+        key="analyze_mri",
+    )
+
+    if analyze_clicked:
+        try:
+            with st.spinner(
+                "Loading AI models (first run may take longer) and analyzing MRI..."
+            ):
+                bundle, cnn = load_models()
+                scaler = bundle["scaler"]
+                mask = bundle["mask"]
+                svm = bundle["svm"]
+                classes = list(bundle["classes"])
+
+                probabilities = classify_image(img, cnn, scaler, mask, svm)
+                predicted_index = int(np.argmax(probabilities))
+                heatmap = make_occlusion_heatmap(
+                    img, cnn, scaler, mask, svm, predicted_index
+                )
+
+            st.session_state["pred"] = {
+                "key": file_key,
+                "k": predicted_index,
+                "proba": probabilities,
+                "heatmap": heatmap,
+                "classes": classes,
+                "selected_count": int(np.sum(mask)),
+                "total_features": len(mask),
+            }
+            store_log(
+                st.session_state.get("username", ""),
+                "analysis",
+                f"{LABELS.get(classes[predicted_index], classes[predicted_index])} "
+                f"{probabilities[predicted_index] * 100:.1f}%",
+            )
+        except Exception as e:
+            st.error(f"Analysis failed: {e}")
+            st.info(
+                "Check that the model bundle exists and that its scaler, feature "
+                "mask, SVM and class labels match the MobileNetV2 features."
+            )
+            return
 
     pred = st.session_state.get("pred")
-    if pred and pred["key"] != key:
-        pred = None
+    if not pred or pred.get("key") != file_key or "classes" not in pred:
+        st.info("Your MRI preview is ready. Click **Analyze MRI** to generate the result.")
+        return
 
-    tumor = None
-    if pred and classes[pred["k"]] != "notumor":
-        tumor = estimate_tumor(img, fov)
+    k = pred["k"]
+    proba = pred["proba"]
+    classes = pred["classes"]
+    ist = timezone(timedelta(hours=5, minutes=30))
 
-    col_img, col_rep = st.columns(2)
-
+    col_img, col_rep = st.columns([1, 1])
     with col_img:
-        st.image(img, caption="Selected MRI image", use_container_width=True)
-        if tumor is not None:
-            st.image(tumor["overlay"], caption="Region used for size estimate (red outline)",
-                     use_container_width=True)
+        st.markdown("#### 🔥 AI Region-Importance Heatmap")
+        st.image(
+            pred["heatmap"],
+            caption="Highlighted regions influenced the classifier's prediction "
+                    "(not a tumor boundary or confirmed tumor location).",
+            use_container_width=True,
+        )
+        st.caption(
+            "Warm colours indicate image regions whose removal changed the "
+            "predicted-class confidence. This is an approximate model explanation."
+        )
 
     with col_rep:
         st.markdown("### 📋 Analysis Report")
-        if pred is None:
-            st.info("Click **Analyze** to generate the report for this image.")
-        else:
-            k, proba = pred["k"], pred["proba"]
-            ist = timezone(timedelta(hours=5, minutes=30))
-            st.caption(f"File: {uploaded.name}  |  Generated: "
-                       f"{datetime.now(ist).strftime('%d %b %Y, %I:%M %p')} IST")
-            st.subheader(LABELS.get(classes[k], classes[k]))
-            st.write(f"Confidence: **{proba[k] * 100:.2f}%**")
-            for c, p in zip(classes, proba):
-                st.write(f"{LABELS.get(c, c)} - {p * 100:.1f}%")
-                st.progress(float(p))
-            st.caption(f"ZOA selected {int(mask.sum())} of {len(mask)} CNN features.")
+        st.caption(
+            f"File: {uploaded.name} | Generated: "
+            f"{datetime.now(ist).strftime('%d %b %Y, %I:%M %p')} IST"
+        )
+        st.subheader(LABELS.get(classes[k], str(classes[k])))
+        st.write(f"Confidence: **{proba[k] * 100:.2f}%**")
 
-            if classes[k] != "notumor":
-                st.markdown("#### 📏 Tumor size (approximate)")
-                if tumor is None:
-                    st.warning("Tumor detected, but its size could not be estimated "
-                               "from this image.")
-                else:
-                    m1, m2 = st.columns(2)
-                    m1.metric("Length", f"{tumor['length_mm']:.1f} mm",
-                              f"{tumor['length_mm'] / 10:.2f} cm", delta_color="off")
-                    m2.metric("Width", f"{tumor['width_mm']:.1f} mm",
-                              f"{tumor['width_mm'] / 10:.2f} cm", delta_color="off")
-                    st.caption("Length = longest dimension, width = perpendicular dimension. "
-                               "Estimated from a single 2D image with an assumed scale, "
-                               "so it is approximate, not a clinical measurement.")
-                st.info("🩺 **Important:** This is an automated screening result, not a diagnosis. "
-                        "Please share this report with a doctor (neurologist, neurosurgeon or "
-                        "radiologist). The doctor will confirm the findings on the original scans "
-                        "and decide the required tests, treatment and precautions.")
-            else:
-                st.success("✅ No tumor was detected in this image. This does not replace a medical "
-                           "opinion - if you have symptoms such as persistent headache, seizures or "
-                           "vision problems, please consult a doctor.")
+        st.markdown("**Class probabilities**")
+        for class_name, probability in zip(classes, proba):
+            st.write(f"{LABELS.get(class_name, str(class_name))} - {probability * 100:.1f}%")
+            st.progress(float(probability))
 
-    st.warning("For research and educational use only. Not a substitute for professional medical diagnosis.")
+        st.caption(
+            f"ZOA selected {pred['selected_count']} of "
+            f"{pred['total_features']} CNN features."
+        )
+
+    if classes[k] != "notumor":
+        st.warning(
+            "The classifier predicted a tumor category. The heatmap only shows "
+            "regions influencing the model; it does not prove that a tumor is "
+            "present there or measure its boundary. A radiologist must review "
+            "the original MRI."
+        )
+    else:
+        st.success(
+            "The classifier predicted no tumor for this image. This result "
+            "does not rule out disease; consult a qualified doctor if there "
+            "are symptoms or concerns."
+        )
+
+    st.warning(
+        "Research and educational use only. Not a substitute for professional "
+        "medical diagnosis. The heatmap is an explainability aid, not a "
+        "clinically validated tumor segmentation."
+    )
 
 
 # ---------------------------------------------------------------
