@@ -285,7 +285,7 @@ def verify_user(identifier, password):
 def auth_page():
     st.markdown('<div class="brand"><h1>🧠 MRI NeuroScan </h1></div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="tagline">Brain tumor MRI classification · CNN + ZOA + SVM</div>',
+        '<div class="tagline">Brain tumor MRI classification </div>',
         unsafe_allow_html=True,
     )
     if not USE_SUPABASE:
